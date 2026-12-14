@@ -6,21 +6,27 @@ if (!empty($_SESSION['user_id'])) { header('Location: ' . $home($_SESSION['role'
 $error = '';
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_check();
-    $stmt = $pdo->prepare("SELECT u.*, o.Officer_Name FROM USERS u JOIN OFFICER o ON u.Officer_ID = o.Officer_ID WHERE u.Username = ?");
-    $stmt->execute([trim($_POST['username'] ?? '')]);
+    $uname = trim($_POST['username'] ?? '');
+    $stmt = $pdo->prepare("SELECT u.*, r.Role_Name FROM STAFF_USER u JOIN ROLE r ON u.Role_ID = r.Role_ID WHERE u.Username = ?");
+    $stmt->execute([$uname]);
     $user = $stmt->fetch();
     if ($user && password_verify($_POST['password'] ?? '', $user['Password_Hash'])) {
-        session_regenerate_id(true);
-        $_SESSION['user_id'] = $user['User_ID'];
-        $_SESSION['username'] = $user['Username'];
-        $_SESSION['role'] = $user['Role'];
-        $_SESSION['officer_id'] = $user['Officer_ID'];
-        $_SESSION['officer_name'] = $user['Officer_Name'];
-        log_activity($pdo, 'LOGIN', 'Logged in as ' . $user['Role']);
-        header('Location: ' . $home($user['Role'])); exit();
+        if (!(int)$user['Is_Active']) {
+            log_activity($pdo, 'LOGIN_BLOCKED', 'Inactive account login attempt: ' . $uname, null, $user['User_ID']);
+            $error = 'This account has been deactivated. Please contact the administrator.';
+        } else {
+            session_regenerate_id(true);
+            $_SESSION['user_id']   = (int)$user['User_ID'];
+            $_SESSION['username']  = $user['Username'];
+            $_SESSION['role']      = $user['Role_Name'];
+            $_SESSION['full_name'] = $user['First_Name'] . ' ' . $user['Last_Name'];
+            log_activity($pdo, 'LOGIN', 'Logged in as ' . $user['Role_Name']);
+            header('Location: ' . $home($user['Role_Name'])); exit();
+        }
+    } else {
+        log_activity($pdo, 'LOGIN_FAILED', 'Attempted username: ' . $uname);
+        $error = 'Invalid username or password.';
     }
-    log_activity($pdo, 'LOGIN_FAILED', 'Attempted username: ' . trim($_POST['username'] ?? ''));
-    $error = 'Invalid username or password.';
 }
 page_head('Staff Login');
 ?>
