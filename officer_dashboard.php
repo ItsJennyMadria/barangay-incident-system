@@ -2,57 +2,74 @@
 require_once 'includes/auth_check.php';
 checkAccess('Officer');
 require_once 'config/db.php';
-$me = $_SESSION['officer_id'];
+$me = (int)$_SESSION['user_id'];
 $statuses = $pdo->query("SELECT * FROM INCIDENT_STATUS ORDER BY Status_ID")->fetchAll();
 $sn = array_column($statuses, 'Status_Name', 'Status_ID');
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_check();
-    $ref = $_POST['ref'] ?? ''; $act = $_POST['action'] ?? '';
-    $own = $pdo->prepare("SELECT Status_ID FROM INCIDENT WHERE Incident_Ref=? AND Officer_ID=?");
-    $own->execute([$ref, $me]);
+    $incId = (int)($_POST['incident_id'] ?? 0);
+    $act = $_POST['action'] ?? '';
+    $own = $pdo->prepare("SELECT Incident_Ref, Status_ID FROM vw_incident_current WHERE Incident_ID=? AND Assigned_User_ID=?");
+    $own->execute([$incId, $me]);
     $cur = $own->fetch();
     try {
-        if (!$cur || !can($pdo, 'VIEW_ASSIGNED')) flash('That incident is not assigned to you.', 'err');
-        elseif ($act === 'status') {
+        if (!$cur || !can($pdo, 'VIEW_ASSIGNED')) {
+            flash('That incident is not assigned to you.', 'err');
+        } elseif ($act === 'status') {
             $new = (int)($_POST['status_id'] ?? 0);
-            if (!can($pdo, 'UPDATE_STATUS')) flash('You do not have access to change case status.', 'err');
-            elseif (!isset($sn[$new])) flash('Invalid status.', 'err');
-            else {
-                $pdo->prepare("UPDATE INCIDENT SET Status_ID=? WHERE Incident_Ref=? AND Officer_ID=?")->execute([$new, $ref, $me]);
-                log_activity($pdo, 'STATUS_CHANGED', $sn[$cur['Status_ID']] . ' -> ' . $sn[$new], $ref);
-                flash("Status of $ref updated.");
-            }
+            $remarks = trim($_POST['remarks'] ?? '');
+            $st = $pdo->prepare("CALL sp_update_incident_status(?, ?, ?, ?)");
+            $st->execute([$incId, $new, $me, $remarks]);
+            $st->closeCursor();
+            flash("Status of {$cur['Incident_Ref']} updated.");
         } elseif ($act === 'followup') {
             $note = trim($_POST['note'] ?? '');
             if (!can($pdo, 'ADD_FOLLOWUP')) flash('You do not have access to add follow-ups.', 'err');
             elseif ($note === '' || mb_strlen($note) > 255) flash('Enter a note (max 255 characters).', 'err');
             else {
-                $pdo->prepare("INSERT INTO INCIDENT_FOLLOWUP (Incident_Ref,Follow_up_Date,Follow_up_Note) VALUES (?,CURDATE(),?)")->execute([$ref, $note]);
-                log_activity($pdo, 'FOLLOWUP_ADDED', $note, $ref);
-                flash("Follow-up added to $ref.");
+                $pdo->prepare("INSERT INTO INCIDENT_FOLLOWUP (Incident_ID, User_ID, Followup_Note) VALUES (?,?,?)")
+                    ->execute([$incId, $me, $note]);
+                log_activity($pdo, 'FOLLOWUP_ADDED', $note, $incId);
+                flash("Follow-up added to {$cur['Incident_Ref']}.");
             }
         }
-    } catch (PDOException $e) { flash('Update failed.', 'err'); }
+    } catch (PDOException $e) {
+        flash(db_err($e, 'Update failed.'), 'err');
+    }
     header('Location: officer_dashboard.php'); exit();
 }
+
 $cases = []; $notes = [];
 if (can($pdo, 'VIEW_ASSIGNED')) {
-    $st = $pdo->prepare("SELECT i.Incident_Ref, i.Incident_Date, i.Incident_Time, i.Description, i.Other_Specify, i.Location, i.Status_ID, r.Resident_Name, r.Contact, t.Type_Name
-        FROM INCIDENT i JOIN RESIDENT r ON i.Resident_ID=r.Resident_ID JOIN INCIDENT_TYPE t ON i.Type_ID=t.Type_ID
-        WHERE i.Officer_ID=? ORDER BY i.Incident_Date DESC");
-    $st->execute([$me]); $cases = $st->fetchAll();
-    $fu = $pdo->prepare("SELECT f.* FROM INCIDENT_FOLLOWUP f JOIN INCIDENT i ON f.Incident_Ref=i.Incident_Ref WHERE i.Officer_ID=? ORDER BY f.Follow_up_Date, f.Followup_ID");
+    $st = $pdo->prepare("SELECT * FROM vw_incident_current WHERE Assigned_User_ID=? ORDER BY Incident_Date DESC, Incident_ID DESC");
+    $st->execute([$me]);
+    $cases = $st->fetchAll();
+
+    $fu = $pdo->prepare("SELECT f.Incident_ID, f.Followup_At, f.Followup_Note, CONCAT(u.First_Name,' ',u.Last_Name) AS Author
+        FROM INCIDENT_FOLLOWUP f
+        JOIN STAFF_USER u ON f.User_ID=u.User_ID
+        JOIN INCIDENT_ASSIGNMENT ia ON ia.Incident_ID=f.Incident_ID AND ia.Unassigned_At IS NULL
+        WHERE ia.User_ID=? ORDER BY f.Followup_At, f.Followup_ID");
     $fu->execute([$me]);
-    foreach ($fu->fetchAll() as $f) $notes[$f['Incident_Ref']][] = $f;
+    foreach ($fu->fetchAll() as $f) $notes[(int)$f['Incident_ID']][] = $f;
 }
-$closed = count(array_filter($cases, fn($c) => $sn[$c['Status_ID']] === 'Closed'));
-$all = can($pdo, 'VIEW_ALL') ? $pdo->query("SELECT i.Incident_Ref, i.Incident_Date, i.Location, t.Type_Name, s.Status_Name, o.Officer_Name FROM INCIDENT i
-    JOIN INCIDENT_TYPE t ON i.Type_ID=t.Type_ID JOIN INCIDENT_STATUS s ON i.Status_ID=s.Status_ID LEFT JOIN OFFICER o ON i.Officer_ID=o.Officer_ID ORDER BY i.Incident_Date DESC")->fetchAll() : null;
-$ma = $pdo->prepare("SELECT p.Permission_Name, p.Description FROM USER_PERMISSION up JOIN PERMISSION p ON up.Permission_ID=p.Permission_ID WHERE up.User_ID=? ORDER BY p.Permission_ID");
-$ma->execute([$_SESSION['user_id']]); $myAccess = $ma->fetchAll();
-$rl = $pdo->prepare("SELECT Action, Incident_Ref, Details, Logged_At FROM ACTIVITY_LOG WHERE User_ID=? ORDER BY Log_ID DESC LIMIT 8");
-$rl->execute([$_SESSION['user_id']]); $recent = $rl->fetchAll();
-$canS = can($pdo, 'UPDATE_STATUS'); $canF = can($pdo, 'ADD_FOLLOWUP');
+
+$closed = count(array_filter($cases, fn($c) => $c['Status_Name'] === 'Closed'));
+$all = can($pdo, 'VIEW_ALL')
+    ? $pdo->query("SELECT Incident_Ref, Incident_Date, Type_Name, Purok_Name, Landmark, Status_Name, Officer_Name FROM vw_incident_current ORDER BY Incident_Date DESC, Incident_ID DESC")->fetchAll()
+    : null;
+
+$ma = $pdo->prepare("SELECT Permission_Name, Description FROM PERMISSION WHERE fn_staff_has_permission(?, Permission_Code)=1 ORDER BY Permission_ID");
+$ma->execute([$me]);
+$myAccess = $ma->fetchAll();
+
+$rl = $pdo->prepare("SELECT Action, Incident_Ref, Details, Logged_At FROM vw_activity_log_details WHERE User_ID=? ORDER BY Log_ID DESC LIMIT 8");
+$rl->execute([$me]);
+$recent = $rl->fetchAll();
+
+$canS = can($pdo, 'UPDATE_STATUS');
+$canF = can($pdo, 'ADD_FOLLOWUP');
 page_head('Officer Dashboard', true);
 show_flash();
 ?>
@@ -65,16 +82,21 @@ show_flash();
 <?php if (!can($pdo, 'VIEW_ASSIGNED')): ?><div class="alert err">You do not currently have access to view assigned cases. Please ask the admin.</div><?php else: ?>
 <div class="card"><div class="tbl"><table>
   <tr><th>Ref</th><th>Date</th><th>Type</th><th>Location</th><th>Complainant</th><th>Status</th><th>Follow-ups</th></tr>
-  <?php foreach ($cases as $c): ?>
+  <?php foreach ($cases as $c): $cid = (int)$c['Incident_ID']; ?>
   <tr>
-    <td><b><?= h($c['Incident_Ref']) ?></b></td><td><?= h($c['Incident_Date']) ?><br><span class="muted"><?= h(substr($c['Incident_Time'] ?? '', 0, 5)) ?></span></td><td><b><?= h($c['Type_Name']) ?></b><?= $c['Other_Specify'] ? ': ' . h($c['Other_Specify']) : '' ?><?php if ($c['Description']): ?><details><summary>Details</summary><?= h($c['Description']) ?></details><?php endif; ?></td>
-    <td><?= h($c['Location']) ?></td><td><?= h($c['Resident_Name']) ?><br><span class="muted"><?= h($c['Contact']) ?></span></td>
-    <td><?php if ($canS): ?><form method="POST" class="inline"><?= csrf_field() ?><input type="hidden" name="action" value="status"><input type="hidden" name="ref" value="<?= h($c['Incident_Ref']) ?>">
-      <select name="status_id"><?= opts($statuses, 'Status_ID', 'Status_Name', $c['Status_ID']) ?></select><button class="btn sm">Save</button></form>
-      <?php else: echo h($sn[$c['Status_ID']]); endif; ?></td>
-    <td><details><summary><?= count($notes[$c['Incident_Ref']] ?? []) ?> logged</summary>
-      <?php foreach ($notes[$c['Incident_Ref']] ?? [] as $n) echo '<div class="muted">' . h($n['Follow_up_Date']) . ' – ' . h($n['Follow_up_Note']) . '</div>'; ?>
-      <?php if ($canF): ?><form method="POST" class="inline" style="margin-top:8px"><?= csrf_field() ?><input type="hidden" name="action" value="followup"><input type="hidden" name="ref" value="<?= h($c['Incident_Ref']) ?>">
+    <td><b><?= h($c['Incident_Ref']) ?></b><br><span class="muted"><?= h($c['Urgency_Label']) ?></span></td>
+    <td><?= h($c['Incident_Date']) ?><br><span class="muted"><?= h(substr($c['Incident_Time'] ?? '', 0, 5)) ?></span></td>
+    <td><b><?= h($c['Type_Name']) ?></b><?= $c['Other_Specify'] ? ': ' . h($c['Other_Specify']) : '' ?><?php if ($c['Description']): ?><details><summary>Details</summary><?= h($c['Description']) ?></details><?php endif; ?></td>
+    <td><?= h($c['Purok_Name']) ?><?php if ($c['Landmark']): ?><br><span class="muted"><?= h($c['Landmark']) ?></span><?php endif; ?></td>
+    <td><?= h($c['Resident_Name']) ?><br><span class="muted"><?= h($c['Contact']) ?></span></td>
+    <td><?php if ($canS): ?><form method="POST" class="inline"><?= csrf_field() ?><input type="hidden" name="action" value="status"><input type="hidden" name="incident_id" value="<?= $cid ?>">
+      <select name="status_id"><?= opts($statuses, 'Status_ID', 'Status_Name', $c['Status_ID']) ?></select>
+      <input name="remarks" maxlength="255" placeholder="Remarks (optional)" style="max-width:140px">
+      <button class="btn sm">Save</button></form>
+      <?php else: echo h($c['Status_Name']); endif; ?></td>
+    <td><details><summary><?= (int)$c['Followup_Count'] ?> logged</summary>
+      <?php foreach ($notes[$cid] ?? [] as $n) echo '<div class="muted">' . h(substr($n['Followup_At'], 0, 16)) . ' (' . h($n['Author']) . ') – ' . h($n['Followup_Note']) . '</div>'; ?>
+      <?php if ($canF): ?><form method="POST" class="inline" style="margin-top:8px"><?= csrf_field() ?><input type="hidden" name="action" value="followup"><input type="hidden" name="incident_id" value="<?= $cid ?>">
         <input name="note" maxlength="255" placeholder="New follow-up note" required><button class="btn sm">Add</button></form><?php endif; ?></details></td>
   </tr>
   <?php endforeach; ?>
@@ -84,7 +106,7 @@ show_flash();
 <?php if ($all !== null): ?>
 <div class="card"><h2>All incidents (read-only)</h2><div class="tbl"><table>
   <tr><th>Ref</th><th>Date</th><th>Type</th><th>Location</th><th>Status</th><th>Officer</th></tr>
-  <?php foreach ($all as $a) echo '<tr><td><b>' . h($a['Incident_Ref']) . '</b></td><td>' . h($a['Incident_Date']) . '</td><td>' . h($a['Type_Name']) . '</td><td>' . h($a['Location']) . '</td><td>' . h($a['Status_Name']) . '</td><td>' . h($a['Officer_Name'] ?? 'Unassigned') . '</td></tr>'; ?>
+  <?php foreach ($all as $a) echo '<tr><td><b>' . h($a['Incident_Ref']) . '</b></td><td>' . h($a['Incident_Date']) . '</td><td>' . h($a['Type_Name']) . '</td><td>' . h($a['Purok_Name'] . ($a['Landmark'] ? ' – ' . $a['Landmark'] : '')) . '</td><td>' . h($a['Status_Name']) . '</td><td>' . h($a['Officer_Name'] ?? 'Unassigned') . '</td></tr>'; ?>
 </table></div></div>
 <?php endif; ?>
 <div class="grid">
