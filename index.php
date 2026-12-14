@@ -5,57 +5,69 @@ $hotlines = require 'config/hotlines.php';
 $types = $pdo->query("SELECT t.*, s.Service_Name FROM INCIDENT_TYPE t JOIN SERVICE s ON t.Service_ID=s.Service_ID
     ORDER BY (t.Type_Name='Other'), s.Service_ID, t.Type_Name")->fetchAll();
 $byId = array_column($types, null, 'Type_ID');
+$puroks = $pdo->query("SELECT Purok_ID, Purok_Name FROM PUROK ORDER BY Purok_ID")->fetchAll();
+$purokIds = array_map('intval', array_column($puroks, 'Purok_ID'));
 $errors = [];
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_check();
-    $name = trim($_POST['name'] ?? ''); $contact = trim($_POST['contact'] ?? ''); $loc = trim($_POST['location'] ?? '');
-    $type = (int)($_POST['type_id'] ?? 0); $date = $_POST['date'] ?? ''; $time = $_POST['time'] ?? '';
-    $desc = trim($_POST['description'] ?? ''); $spec = trim($_POST['other_specify'] ?? '');
-    $t = $byId[$type] ?? null; $isOther = $t && $t['Type_Name'] === 'Other';
-    if (mb_strlen($name) < 2 || mb_strlen($name) > 100) $errors[] = 'Please enter your full name.';
+    $fname   = trim($_POST['first_name'] ?? '');
+    $mname   = trim($_POST['middle_name'] ?? '');
+    $lname   = trim($_POST['last_name'] ?? '');
+    $suffix  = trim($_POST['suffix'] ?? '');
+    $contact = trim($_POST['contact'] ?? '');
+    $resPurok = ($_POST['resident_purok_id'] ?? '') !== '' ? (int)$_POST['resident_purok_id'] : null;
+    $incPurok = (int)($_POST['purok_id'] ?? 0);
+    $landmark = trim($_POST['landmark'] ?? '');
+    $type    = (int)($_POST['type_id'] ?? 0);
+    $date    = $_POST['date'] ?? '';
+    $time    = $_POST['time'] ?? '';
+    $desc    = trim($_POST['description'] ?? '');
+    $spec    = trim($_POST['other_specify'] ?? '');
+    $t = $byId[$type] ?? null;
+    $isOther = $t && $t['Type_Name'] === 'Other';
+
+    if (mb_strlen($fname) < 2 || mb_strlen($fname) > 50) $errors[] = 'Please enter your first name (2 to 50 characters).';
+    if (mb_strlen($mname) > 50) $errors[] = 'Middle name must be 50 characters or fewer.';
+    if (mb_strlen($lname) < 2 || mb_strlen($lname) > 50) $errors[] = 'Please enter your last name (2 to 50 characters).';
+    if (mb_strlen($suffix) > 10) $errors[] = 'Suffix must be 10 characters or fewer.';
     if (!preg_match('/^[0-9+\- ]{7,20}$/', $contact)) $errors[] = 'Please enter a valid contact number.';
-    if ($loc === '' || mb_strlen($loc) > 100) $errors[] = 'Please tell us where it happened.';
+    if ($resPurok !== null && !in_array($resPurok, $purokIds, true)) $errors[] = 'Choose a valid resident purok.';
+    if (!in_array($incPurok, $purokIds, true)) $errors[] = 'Please choose the purok where the incident happened.';
+    if (mb_strlen($landmark) > 100) $errors[] = 'Landmark details must be 100 characters or fewer.';
     if (!$t) $errors[] = 'Please choose an incident type.';
-    if ($isOther && (mb_strlen($spec) < 3 || mb_strlen($spec) > 100)) $errors[] = 'You chose "Other": please say briefly what kind of problem it is (for example "stray dogs").';
+    if ($isOther && (mb_strlen($spec) < 3 || mb_strlen($spec) > 100)) $errors[] = 'You chose "Other": please specify briefly what kind of problem it is.';
     if (mb_strlen($desc) < ($isOther ? 20 : 10) || mb_strlen($desc) > 500) $errors[] = 'Please describe what happened (' . ($isOther ? '20' : '10') . ' to 500 characters).';
     $dt = DateTime::createFromFormat('Y-m-d H:i', "$date $time");
     if (!$dt || $dt->format('Y-m-d H:i') !== "$date $time") $errors[] = 'Please enter a valid date and time.';
-    elseif ($dt > new DateTime()) $errors[] = 'That date and time has not happened yet. Please enter when the incident actually occurred (an estimate is fine).';
+    elseif ($dt > new DateTime()) $errors[] = 'That date and time has not happened yet. Please enter when the incident actually occurred.';
+
     if (!$errors) {
         try {
-            $pdo->beginTransaction();
-            $st = $pdo->prepare("SELECT Resident_ID FROM RESIDENT WHERE Resident_Name = ? AND Contact = ?");
-            $st->execute([$name, $contact]);
-            $rid = $st->fetchColumn();
-            if (!$rid) {
-                $n = (int)$pdo->query("SELECT COALESCE(MAX(CAST(SUBSTRING(Resident_ID,3) AS UNSIGNED)),0) FROM RESIDENT")->fetchColumn() + 1;
-                $rid = sprintf('R-%03d', $n);
-                $pdo->prepare("INSERT INTO RESIDENT VALUES (?,?,?)")->execute([$rid, $name, $contact]);
-            }
-            $n = (int)$pdo->query("SELECT COALESCE(MAX(CAST(SUBSTRING(Incident_Ref,5) AS UNSIGNED)),0) FROM INCIDENT")->fetchColumn() + 1;
-            $ref = sprintf('INC-%03d', $n);
-            $pdo->prepare("INSERT INTO INCIDENT (Incident_Ref,Incident_Date,Incident_Time,Location,Description,Other_Specify,Type_ID,Resident_ID,Officer_ID,Status_ID)
-                VALUES (?,?,?,?,?,?,?,?,NULL,(SELECT Status_ID FROM INCIDENT_STATUS WHERE Status_Name='Open'))")
-                ->execute([$ref, $dt->format('Y-m-d'), $dt->format('H:i:s'), $loc, $desc, $isOther ? $spec : null, $type, $rid]);
-            $pdo->commit();
-            log_activity($pdo, 'REPORT_SUBMITTED', "Public report from resident $rid; routed to {$t['Service_Name']}", $ref, null);
+            $st = $pdo->prepare("CALL sp_submit_incident(?,?,?,?,?,?,?,?,?,?,?,?,?,@inc_id,@inc_ref)");
+            $st->execute([
+                $fname, $mname !== '' ? $mname : null, $lname, $suffix, $contact, $resPurok,
+                $incPurok, $landmark !== '' ? $landmark : null, $dt->format('Y-m-d'), $dt->format('H:i:s'),
+                $type, $isOther ? $spec : null, $desc
+            ]);
+            $st->closeCursor();
+            $out = $pdo->query("SELECT @inc_id AS Incident_ID, @inc_ref AS Incident_Ref")->fetch();
+            $ref = $out['Incident_Ref'];
             flash("Report submitted! Reference number: $ref. It was routed to {$t['Service_Name']}. Keep the number to track your report." . ($t['Is_Urgent'] ? ' If anyone is in danger, call 911 now.' : ''));
-            header('Location: index.php?track=' . $ref); exit();
+            header('Location: index.php?track=' . urlencode($ref)); exit();
         } catch (PDOException $e) {
-            if ($pdo->inTransaction()) $pdo->rollBack();
-            $errors[] = 'We could not save your report. Please try again.';
+            $errors[] = db_err($e, 'We could not save your report. Please try again.');
         }
     }
 }
+
 $track = null;
 if (!empty($_GET['track'])) {
-    $st = $pdo->prepare("SELECT i.Incident_Ref, i.Incident_Date, i.Incident_Time, t.Type_Name, sv.Service_Name, s.Status_Name, o.Officer_Name,
-        (SELECT MAX(Follow_up_Date) FROM INCIDENT_FOLLOWUP f WHERE f.Incident_Ref=i.Incident_Ref) AS Last_Update
-        FROM INCIDENT i JOIN INCIDENT_TYPE t ON i.Type_ID=t.Type_ID JOIN SERVICE sv ON t.Service_ID=sv.Service_ID
-        JOIN INCIDENT_STATUS s ON i.Status_ID=s.Status_ID LEFT JOIN OFFICER o ON i.Officer_ID=o.Officer_ID WHERE i.Incident_Ref = ?");
+    $st = $pdo->prepare("SELECT * FROM vw_incident_current WHERE Incident_Ref = ?");
     $st->execute([strtoupper(trim($_GET['track']))]);
     $track = $st->fetch() ?: false;
 }
+
 $groups = [];
 foreach ($types as $t) $groups[$t['Type_Name'] === 'Other' ? 'Not listed above' : $t['Service_Name']][] = $t;
 $tel = fn($n) => 'tel:' . preg_replace('/\D/', '', $n);
@@ -63,8 +75,8 @@ page_head('Report an Incident');
 show_flash();
 ?>
 <div class="sos">
-  <div><h2> Emergency? Call first, report later.</h2><p>If someone is in danger, fire, or needs medical help, call right away.</p></div>
-  <div><a class="qbtn" href="tel:911"> 911</a><a class="qbtn" href="tel:09163137327"> Police</a><a class="qbtn" href="tel:09352307289">Fire (BFP)</a><a class="qbtn" href="tel:09158139494">Rescue Team</a></div>
+  <div><h2>Emergency? Call first, report later.</h2><p>If someone is in danger, fire, or needs medical help, call right away.</p></div>
+  <div><a class="qbtn" href="tel:911">911</a><a class="qbtn" href="tel:09163137327">Police</a><a class="qbtn" href="tel:09352307289">Fire (BFP)</a><a class="qbtn" href="tel:09158139494">Rescue Team</a></div>
 </div>
 <div class="grid">
   <section class="card">
@@ -74,8 +86,18 @@ show_flash();
     <form method="POST" action="index.php" id="rf">
       <?= csrf_field() ?>
       <div class="row">
-        <div><label>Your full name</label><input name="name" maxlength="100" required value="<?= h($_POST['name'] ?? '') ?>"></div>
+        <div><label>First name</label><input name="first_name" maxlength="50" required value="<?= h($_POST['first_name'] ?? '') ?>"></div>
+        <div><label>Last name</label><input name="last_name" maxlength="50" required value="<?= h($_POST['last_name'] ?? '') ?>"></div>
+      </div>
+      <div class="row">
+        <div><label>Middle name <span class="muted">(optional)</span></label><input name="middle_name" maxlength="50" value="<?= h($_POST['middle_name'] ?? '') ?>"></div>
+        <div><label>Suffix <span class="muted">(optional, e.g. Jr., III)</span></label><input name="suffix" maxlength="10" value="<?= h($_POST['suffix'] ?? '') ?>"></div>
+      </div>
+      <div class="row">
         <div><label>Contact number</label><input name="contact" maxlength="20" required placeholder="09XX-XXX-XXXX" value="<?= h($_POST['contact'] ?? '') ?>"></div>
+        <div><label>Your purok <span class="muted">(leave blank if non-resident)</span></label>
+          <select name="resident_purok_id"><?= opts($puroks, 'Purok_ID', 'Purok_Name', $_POST['resident_purok_id'] ?? '', '-- Non-resident / Not specified --') ?></select>
+        </div>
       </div>
       <label>What kind of incident is it?</label>
       <select name="type_id" id="type" required>
@@ -92,8 +114,14 @@ show_flash();
         <div><label>Estimated time</label><input type="time" id="time" name="time" required value="<?= h($_POST['time'] ?? date('H:i')) ?>"></div>
       </div>
       <div id="dtwarn" class="alert err" style="margin-top:10px" hidden>⚠️ That date and time has not happened yet. Please enter when the incident actually occurred. An estimate is fine.</div>
-      <label>Where did it happen?</label>
-      <input name="location" maxlength="100" required placeholder="e.g. Purok 3, near the chapel" value="<?= h($_POST['location'] ?? '') ?>">
+      <div class="row">
+        <div><label>Purok where it happened</label>
+          <select name="purok_id" required><?= opts($puroks, 'Purok_ID', 'Purok_Name', $_POST['purok_id'] ?? '', '-- Select Purok --') ?></select>
+        </div>
+        <div><label>Nearest landmark <span class="muted">(optional)</span></label>
+          <input name="landmark" maxlength="100" placeholder="e.g. near the chapel" value="<?= h($_POST['landmark'] ?? '') ?>">
+        </div>
+      </div>
       <label>What happened?</label>
       <textarea name="description" rows="4" maxlength="500" required placeholder="Who or what was involved, what you saw or heard, any landmarks..."><?= h($_POST['description'] ?? '') ?></textarea>
       <button class="btn full" type="submit">Submit Report</button>
@@ -105,12 +133,14 @@ show_flash();
       <p class="muted">Enter the reference number you received.</p>
       <form method="GET" class="inline"><input name="track" placeholder="INC-001" required value="<?= h($_GET['track'] ?? '') ?>"><button class="btn sm">Check</button></form>
       <?php if ($track): ?>
-        <p><b><?= h($track['Incident_Ref']) ?></b> · <?= h($track['Type_Name']) ?><br>
+        <p><b><?= h($track['Incident_Ref']) ?></b> · <?= h($track['Type_Name']) ?> <span class="pill"><?= h($track['Urgency_Label']) ?></span><br>
         Happened: <?= h($track['Incident_Date'] . ' ' . substr($track['Incident_Time'] ?? '', 0, 5)) ?><br>
+        Location: <?= h($track['Purok_Name'] . ($track['Landmark'] ? ' – ' . $track['Landmark'] : '')) ?><br>
         Service: <?= h($track['Service_Name']) ?><br>
         Status: <span class="pill"><?= h($track['Status_Name']) ?></span><br>
         Handled by: <?= h($track['Officer_Name'] ?? 'Awaiting assignment') ?><br>
-        Last update: <?= h($track['Last_Update'] ?? 'No updates yet') ?></p>
+        Follow-ups logged: <?= (int)$track['Followup_Count'] ?><br>
+        Last follow-up: <?= h($track['Last_Followup_At'] ?? 'No updates yet') ?></p>
       <?php elseif ($track === false): ?><p class="muted">No report found with that reference.</p><?php endif; ?>
     </div>
     <div class="card"><h2>How it works</h2>
@@ -118,7 +148,7 @@ show_flash();
   </aside>
 </div>
 <div class="card">
-  <h2> Emergency Hotlines</h2>
+  <h2>Emergency Hotlines</h2>
   <p class="muted">Tap a number on your phone to call. Please confirm numbers with the barangay office if a call does not connect.</p>
   <div class="hot-grid">
     <?php foreach ($hotlines as $grp => $items): foreach ($items as [$nm, $nums]): ?>
